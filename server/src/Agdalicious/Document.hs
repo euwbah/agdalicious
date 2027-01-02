@@ -24,7 +24,8 @@ where
 import Control.Lens ((^..), (^?))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Lens (key, values, _Integral, _String)
-import Data.List (find, minimumBy)
+import Data.List (find, minimumBy, nub)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Ord (comparing)
 import Data.Text (Text)
@@ -50,8 +51,16 @@ data Token = Token
     site :: Maybe (FilePath, Int)
   }
 
--- | A hole, by its interaction point number.
-data Goal = Goal {goal :: Int, goalFrom, goalTo :: Int}
+-- | A hole, by its interaction point number, with the type and kind Agda
+-- reported for it in @AllGoalsWarnings@ when available.
+data Goal = Goal
+  { goal :: Int,
+    goalFrom,
+    goalTo :: Int,
+    goalType :: Maybe Text,
+    goalKind :: Maybe Text
+  }
+  deriving (Eq, Show)
 
 fromResponses :: [Aeson.Value] -> Document
 fromResponses responses =
@@ -67,16 +76,27 @@ fromResponses responses =
                   <*> n ^? key "definitionSite" . key "position" . _Integral,
           [f, t] <- [n ^.. key "range" . values . _Integral]
         ],
-      goals =
-        [ Goal i f t
-        | r <- responses,
-          r ^? key "kind" . _String == Just "InteractionPoints",
-          p <- r ^.. key "interactionPoints" . values,
-          Just i <- [p ^? key "id" . _Integral],
-          Just f <- [p ^? key "range" . values . key "start" . key "pos" . _Integral],
-          Just t <- [p ^? key "range" . values . key "end" . key "pos" . _Integral]
-        ]
+      goals = nub goals'
     }
+  where
+    visible =
+      Map.fromList
+        [ (i, (g ^? key "kind" . _String, g ^? key "type" . _String))
+        | r <- responses,
+          r ^? key "info" . key "kind" . _String == Just "AllGoalsWarnings",
+          g <- r ^.. key "info" . key "visibleGoals" . values,
+          Just i <- [g ^? key "constraintObj" . key "id" . _Integral]
+        ]
+    goals' =
+      [ Goal i f t ty k
+      | r <- responses,
+        r ^? key "kind" . _String == Just "InteractionPoints",
+        p <- r ^.. key "interactionPoints" . values,
+        Just i <- [p ^? key "id" . _Integral],
+        Just f <- [p ^? key "range" . values . key "start" . key "pos" . _Integral],
+        Just t <- [p ^? key "range" . values . key "end" . key "pos" . _Integral],
+        let (k, ty) = Map.findWithDefault (Nothing, Nothing) i visible
+      ]
 
 -- | The innermost token at an offset (a name, if there are several).
 tokenAt :: Int -> [Token] -> Maybe Token

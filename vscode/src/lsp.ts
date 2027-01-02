@@ -40,6 +40,16 @@ interface ComputeReply {
   error?: string;
 }
 
+export interface ActionResultNote {
+  level: "error" | "warning" | "info" | string;
+  text: string;
+}
+
+export interface GoalActionReply {
+  changed: boolean;
+  notes: ActionResultNote[];
+}
+
 export class Lsp implements vscode.Disposable {
   private client: LanguageClient | undefined;
   private process: cp.ChildProcess | undefined;
@@ -104,7 +114,7 @@ export class Lsp implements vscode.Disposable {
       middleware: {
         executeCommand: (cmd, cmdArgs, next) => {
           if (cmd === GOAL) {
-            return this.goal(cmdArgs, (a) => next(cmd, a));
+            return this.goal(cmdArgs, (a) => next(cmd, a), false);
           }
           if (cmd === COMPUTE) {
             return this.compute(cmdArgs, (a) => next(cmd, a));
@@ -264,16 +274,51 @@ export class Lsp implements vscode.Disposable {
 
   // arguments: document, goal, Agda's command, what to ask for if the hole
   // is empty (null if nothing), what is in the hole
-  private async goal(args: unknown[], run: (args: unknown[]) => unknown): Promise<unknown> {
+  private async goal(args: unknown[], run: (args: unknown[]) => unknown, quiet: boolean): Promise<unknown> {
     const [uri, goal, command, prompt, inside] = args;
+    let runArgs = args;
     if (typeof prompt === "string" && (inside === undefined || inside === null || inside === "")) {
       const input = await vscode.window.showInputBox({ title: String(command), prompt });
       if (input === undefined) {
         return undefined;
       }
-      return run([uri, goal, command, prompt, input]);
+      runArgs = [uri, goal, command, prompt, input];
     }
-    return run(args);
+    const reply = (await run(runArgs)) as GoalActionReply | null | undefined;
+    if (!quiet) {
+      this.showNotes(reply);
+    }
+    return reply;
+  }
+
+  private showNotes(reply: GoalActionReply | null | undefined): void {
+    for (const note of reply?.notes ?? []) {
+      const message = `Agda: ${note.text}`;
+      if (note.level === "error") {
+        void vscode.window.showErrorMessage(message);
+      } else if (note.level === "warning") {
+        void vscode.window.showWarningMessage(message);
+      } else {
+        void vscode.window.showInformationMessage(message);
+      }
+    }
+  }
+
+  /**
+   * Run a goal command for the infoview, asking for input if needed and
+   * returning its notes instead of showing them as notifications.
+   */
+  async runGoal(args: unknown[]): Promise<GoalActionReply | undefined> {
+    const client = this.running;
+    if (client === undefined) {
+      void vscode.window.showWarningMessage("agdalicious: the language server is not running");
+      return undefined;
+    }
+    return this.goal(
+      args,
+      (a) => client.sendRequest("workspace/executeCommand", { command: GOAL, arguments: a }),
+      true,
+    ) as Promise<GoalActionReply | undefined>;
   }
 
   // arguments: document, ComputeMode, expression ("" to ask for it)

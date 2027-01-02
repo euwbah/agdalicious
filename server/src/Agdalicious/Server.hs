@@ -34,6 +34,7 @@ import Agdalicious.Hover (Info (..), render)
 import Agdalicious.Manual qualified as Manual
 import Agdalicious.Source qualified as Source
 import Agdalicious.Infoview (InfoviewParams (..), InfoviewResult (..))
+import Agdalicious.Infoview qualified as Infoview
 import Agdalicious.Libraries qualified as Libraries
 import Agdalicious.WorkspaceAction qualified as WorkspaceAction
 import Agdalicious.Shadow (Shadow)
@@ -51,7 +52,7 @@ import Control.Monad.Trans.Maybe (MaybeT (..), hoistMaybe, runMaybeT)
 import Data.Aeson ((.=))
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Types (parseEither)
-import Data.Aeson.Lens (key, values, _String)
+import Data.Aeson.Lens (key, values, _Bool, _String)
 import Data.Bifunctor (first)
 import Data.Char (isAlphaNum, isAsciiLower)
 import Data.Foldable (for_)
@@ -246,8 +247,8 @@ handlers =
         case (p ^. L.command, traverse Aeson.fromJSON (maybe [] id (p ^. L.arguments))) of
           (c, Aeson.Success (Aeson.String u : Aeson.Number g : Aeson.String cmd : rest)) | c == goalCommandName -> do
             -- the editor may have asked for the input (the hole being empty)
-            runGoalCommand (canonicalUri (Uri u)) (round g) cmd (case drop 1 rest of Aeson.String i : _ -> Just i; _ -> Nothing)
-            respond (Right (InR Null))
+            result <- runGoalCommand (canonicalUri (Uri u)) (round g) cmd (case drop 1 rest of Aeson.String i : _ -> Just i; _ -> Nothing)
+            respond (Right (InL (Aeson.toJSON result)))
           (c, Aeson.Success [Aeson.String u, Aeson.String mode, Aeson.String expr]) | c == WorkspaceAction.computeCommandName -> do
             respond . Right . InL =<< runCompute (canonicalUri (Uri u)) mode expr
           _ -> respond (Left (TResponseError (InR ErrorCodes_InvalidParams) "unknown command" Nothing))
@@ -314,7 +315,21 @@ load uri = for_ (uriToFilePath uri) $ \file -> do
               { toOriginalPath = \raw -> maybe (T.unpack raw) id (Shadow.unshadow shadow (T.unpack raw))
               , toOriginalText = Shadow.unshadowText shadow
               }
-          diagnostics = DiagnosticsParsing.diagnosticsOf paths file responses
+      rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
+      let diagnostics =
+            DiagnosticsParsing.diagnosticsOf paths file responses
+              <> [ Diagnostic
+                     (rangeOf (goalFrom g) (goalTo g) rope)
+                     (Just DiagnosticSeverity_Hint)
+                     (Just (InR "visibleGoals"))
+                     Nothing
+                     (Just "agda")
+                     ("Goal ?" <> tshow (goal g) <> maybe "" (" : " <>) (goalType g))
+                     Nothing
+                     Nothing
+                     Nothing
+                 | g <- Doc.goals doc
+                 ]
       debug
         ( "load: done "
             <> getUri uri
@@ -387,17 +402,31 @@ hover uri pos = runMaybeT $ do
 -- | A hole: its type, and what is in scope there.
 goalInfo :: Uri -> Goal -> ServerM Info
 goalInfo uri g = do
-  rs <- query uri ("Cmd_goal_type_context Simplified " <> show (goal g) <> " noRange \"\"")
+  (types, entries) <- goalParts uri (goal g)
   pure
     mempty
-      { signature = ["?" <> T.pack (show (goal g)) <> " : " <> ty | ty <- rs ^.. traverse . key "info" . key "goalInfo" . key "type" . _String]
-      , code =
-          [ n <> " : " <> b
-          | e <- rs ^.. traverse . key "info" . key "goalInfo" . key "entries" . values
-          , Just n <- [e ^? key "reifiedName" . _String]
-          , Just b <- [e ^? key "binding" . _String]
-          ]
+      { signature = ["?" <> T.pack (show (goal g)) <> " : " <> ty | ty <- types]
+      , code = [Infoview.reifiedName e <> " : " <> Infoview.binding e | e <- entries]
       }
+
+-- | What Agda says about a goal: its type, and its local context entries.
+goalParts :: Uri -> Int -> ServerM ([T.Text], [Infoview.ContextEntry])
+goalParts uri g = do
+  rs <- query uri ("Cmd_goal_type_context Simplified " <> show g <> " noRange \"\"")
+  let entries =
+        [ Infoview.ContextEntry
+            { Infoview.reifiedName = maybe "" id (e ^? key "reifiedName" . _String)
+            , Infoview.binding = maybe "" id (e ^? key "binding" . _String)
+            , Infoview.originalName = e ^? key "originalName" . _String
+            , Infoview.inScope = maybe True id (e ^? key "inScope" . _Bool)
+            }
+        | e <- rs ^.. traverse . key "info" . key "goalInfo" . key "entries" . values
+        , e ^? key "reifiedName" . _String /= Nothing
+        ]
+  pure
+    ( rs ^.. traverse . key "info" . key "goalInfo" . key "type" . _String
+    , entries
+    )
 
 -- | A keyword, symbol, pragma or option is explained by the manual; a name by
 -- its type, its definition and the comments in its source.
@@ -497,9 +526,7 @@ codeActions uri cursor ds = do
   let keyUri = canonicalUri uri
   rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
   loaded <- Map.lookup keyUri <$> (liftIO . readMVar =<< asks documents)
-  let doc = Rope.toText rope
-      -- the holes of the last load that are still a ?
-      questions =
+  let questions =
         [ rangeOf (goalFrom g) (goalTo g) rope
         | g <- maybe [] Doc.goals loaded
         , slice (goalFrom g) (goalTo g) rope == "?"
@@ -526,14 +553,13 @@ codeActions uri cursor ds = do
         , c <- WorkspaceAction.computes
         , let command = Command (WorkspaceAction.computeTitle c) WorkspaceAction.computeCommandName (Just [Aeson.toJSON uri, Aeson.toJSON (WorkspaceAction.computeMode c), Aeson.toJSON expr])
         ]
-  fmap ((<> (goalActions <> computeActions <> holeActions)) . concat) . for [d | d <- ds, d ^. L.source == Just "agda"] $ \d -> do
-    let suggested = CodeAction.notInScope doc (d ^. L.message) (d ^. L.range)
-        imports = filter (("Import " `T.isPrefixOf`) . CodeAction.title) suggested
-    found <- case CodeAction.missingName (d ^. L.message) of
-      Just n | null imports -> importsOf uri doc n
-      _ -> pure []
-    let fs = found <> suggested
-    pure [InR (action CodeActionKind_QuickFix (Just [d]) (length fs == 1) f) | f <- fs]
+  fixes <- diagnosticFixes uri ds
+  let fixActions =
+        [ InR (action CodeActionKind_QuickFix (Just [d]) (length fs == 1) f)
+        | (d, fs) <- fixes
+        , f <- fs
+        ]
+  pure (fixActions <> goalActions <> computeActions <> holeActions)
   where
     action kind about preferred f =
       CodeAction
@@ -545,6 +571,26 @@ codeActions uri cursor ds = do
         (Just (WorkspaceEdit (Just (Map.singleton uri [TextEdit r t | (r, t) <- CodeAction.edits f])) Nothing Nothing))
         Nothing -- command
         Nothing -- data
+
+-- | Quick fixes for Agda diagnostics: for each diagnostic that names
+-- something not in scope, the imports Agda suggests (and modules defining it
+-- when Agda has none).
+diagnosticFixes :: Uri -> [Diagnostic] -> ServerM [(Diagnostic, [CodeAction.Fix])]
+diagnosticFixes uri ds = do
+  rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
+  let doc = Rope.toText rope
+  for [d | d <- ds, d ^. L.source == Just "agda", not (isVisibleGoalDiagnostic d)] $ \d -> do
+    let suggested = CodeAction.notInScope doc (d ^. L.message) (d ^. L.range)
+        imports = filter (("Import " `T.isPrefixOf`) . CodeAction.title) suggested
+    found <- case CodeAction.missingName (d ^. L.message) of
+      Just n | null imports -> importsOf uri doc n
+      _ -> pure []
+    pure (d, found <> suggested)
+
+isVisibleGoalDiagnostic :: Diagnostic -> Bool
+isVisibleGoalDiagnostic d = case d ^. L.code of
+  Just (InR c) -> c == "visibleGoals"
+  _ -> False
 
 -- | Importing a name from one of the modules the document can import but
 -- does not: those whose sources seem to define it, or re-export all of a
@@ -578,29 +624,37 @@ goalCommandName :: T.Text
 goalCommandName = "agdalicious.goal"
 
 -- | Run an Agda command on a goal (with the text in its hole), and do what
--- its responses say: edit the document, or show a message.
-runGoalCommand :: Uri -> Int -> T.Text -> Maybe T.Text -> ServerM ()
+-- its responses say: edit the document, or report notes to the editor.
+runGoalCommand :: Uri -> Int -> T.Text -> Maybe T.Text -> ServerM Infoview.ActionResult
 runGoalCommand uri g cmd input = do
   let keyUri = canonicalUri uri
   rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
   loaded <- Map.lookup keyUri <$> (liftIO . readMVar =<< asks documents)
   let holes = maybe [] Doc.goals loaded
       hole n = listToMaybe [CodeAction.Hole (rangeOf (goalFrom h) (goalTo h) rope) (holeContents (slice (goalFrom h) (goalTo h) rope)) | h <- holes, goal h == n]
-  let tell kind = sendNotification SMethod_WindowShowMessage . ShowMessageParams kind
   case hole g of
-    Nothing -> tell MessageType_Warning "agdalicious: that hole is gone (the file changed since it was last checked): try again once it is checked"
+    Nothing ->
+      pure
+        ( Infoview.ActionResult
+            False
+            [Infoview.ActionResultNote "warning" "agdalicious: that hole is gone (the file changed since it was last checked): try again once it is checked"]
+        )
     Just h -> do
       rs <- query uri (CodeAction.commandLine (CodeAction.GoalCommand "" cmd Nothing) g (maybe (CodeAction.holeText h) id input))
       let CodeAction.Outcome {CodeAction.changes, CodeAction.notes} = CodeAction.outcome (T.lines (Rope.toText rope)) hole g rs
       unless (null changes) . void $
         sendRequest SMethod_WorkspaceApplyEdit (ApplyWorkspaceEditParams (Just cmd) (WorkspaceEdit (Just (Map.singleton uri [TextEdit r t | (r, t) <- changes])) Nothing Nothing)) (const (pure ()))
       sh <- asks shadow
-      for_ notes $ \(err, t) -> tell (if err then MessageType_Error else MessageType_Info) (Shadow.unshadowText sh t)
-      -- Agda says nothing when, for one, there is nothing in the hole to give
-      when (null changes && null notes) . tell MessageType_Warning $
-        if T.null (CodeAction.holeText h)
-          then "Agda did nothing: this command works on what is in the hole. Write it there ({! … !}, see \"Expand ? to {! !}\") and try again"
-          else "Agda did nothing with " <> CodeAction.holeText h
+      let rendered = [Infoview.ActionResultNote (if err then "error" else "info") (Shadow.unshadowText sh t) | (err, t) <- notes]
+          -- Agda says nothing when, for one, there is nothing in the hole to give
+          idle =
+            [ Infoview.ActionResultNote "warning" $
+                if T.null (CodeAction.holeText h)
+                  then "Agda did nothing: this command works on what is in the hole. Write it there ({! … !}, see \"Expand ? to {! !}\") and try again"
+                  else "Agda did nothing with " <> CodeAction.holeText h
+            | null changes && null notes
+            ]
+      pure (Infoview.ActionResult (not (null changes)) (rendered <> idle))
 
 -- * Workspace actions
 
@@ -837,18 +891,79 @@ loadWorker uri = do
           LoadStop -> debug ("worker: stopping for " <> getUri uri)
   loop
 
--- | Compute the infoview contents at a position. Placeholder for now.
+-- | Compute the infoview contents at a position: the goal at the cursor
+-- (with its context), all visible goals, document diagnostics, and the
+-- actions applicable there (goal commands and quick fixes for diagnostics on
+-- the cursor line).
 infoview :: InfoviewParams -> ServerM InfoviewResult
-infoview InfoviewParams {textDocument, position} =
+infoview InfoviewParams {textDocument, position} = do
+  State {agdaDiagnostics, documents, versions, goalCommands} <- asks id
+  let uri = canonicalUri (textDocument ^. L.uri)
+  version <- liftIO (Map.lookup uri <$> readMVar versions)
+  doc <- liftIO (Map.lookup uri <$> readMVar documents)
+  rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
+  let allGoals = maybe [] Doc.goals doc
+      off = offsetOf position rope
+      cur = off >>= \o -> goalAt o allGoals
+      line = position ^. L.line
+  (curTypes, curEntries) <- case cur of
+    Nothing -> pure ([], [])
+    Just g -> goalParts uri (goal g)
+  ds <- liftIO (Map.findWithDefault [] uri <$> readMVar agdaDiagnostics)
+  let shownDiagnostics = filter (not . isVisibleGoalDiagnostic) ds
+      relevant = filter (rangeTouchesLine line . (^. L.range)) shownDiagnostics
+      goalViews =
+        [ Infoview.Goal
+            (goal g)
+            ("?" <> tshow (goal g))
+            (if isCurrent then maybe "" id (listToMaybe curTypes) else maybe "" id (goalType g))
+            (if isCurrent then [Infoview.reifiedName e <> " : " <> Infoview.binding e | e <- curEntries] else [])
+            (if isCurrent then curEntries else [])
+            (rangeOf (goalFrom g) (goalTo g) rope)
+            isCurrent
+            (goalKind g)
+        | g <- allGoals
+        , let isCurrent = maybe False (\c -> goal c == goal g) cur
+        ]
+      goalActions =
+        [ Infoview.Action
+            (CodeAction.menuTitle c)
+            (if isQueryCommand (CodeAction.agdaCommand c) then "query" else "edit")
+            (CodeAction.prompt c)
+            (Just goalCommandName)
+            (Just [Aeson.toJSON uri, Aeson.toJSON (goal g), Aeson.toJSON (CodeAction.agdaCommand c), Aeson.toJSON (CodeAction.prompt c), Aeson.toJSON (holeContents (slice (goalFrom g) (goalTo g) rope))])
+            Nothing
+            False
+        | Just g <- [cur]
+        , c <- goalCommands
+        ]
+  fixes <- diagnosticFixes uri relevant
+  let fixActions =
+        [ Infoview.Action
+            (CodeAction.title f)
+            "quickfix"
+            (Just ("Fixes: " <> T.take 160 (d ^. L.message)))
+            Nothing
+            Nothing
+            (Just (Aeson.toJSON (WorkspaceEdit (Just (Map.singleton uri [TextEdit r t | (r, t) <- CodeAction.edits f])) Nothing Nothing)))
+            (length fs == 1)
+        | (d, fs) <- fixes
+        , f <- fs
+        ]
   pure
-    InfoviewResult
-      { goals = []
-      , messages =
-          [ "agdalicious-lsp: infoview not implemented yet"
-          , "file: " <> getUri (textDocument ^. L.uri)
-          , "line " <> tshow (position ^. L.line + 1) <> ", col " <> tshow (position ^. L.character + 1)
-          ]
-      }
+    ( InfoviewResult
+        version
+        goalViews
+        shownDiagnostics
+        (goalActions <> fixActions)
+        (map (^. L.message) shownDiagnostics)
+    )
+
+isQueryCommand :: T.Text -> Bool
+isQueryCommand cmd = any (`T.isPrefixOf` cmd) ["Cmd_goal_type", "Cmd_context", "Cmd_infer", "Cmd_helper_function", "Cmd_compute", "Cmd_why_in_scope", "Cmd_show_module_contents"]
+
+rangeTouchesLine :: UInt -> Range -> Bool
+rangeTouchesLine line (Range (Position sl _) (Position el _)) = sl <= line && line <= el
 
 logInfo :: T.Text -> ServerM ()
 logInfo t =
