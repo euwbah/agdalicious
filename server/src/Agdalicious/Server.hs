@@ -199,20 +199,20 @@ handlers =
     [ notificationHandler SMethod_Initialized $ \_ ->
         logInfo "agdalicious-lsp initialized"
     , notificationHandler SMethod_TextDocumentDidOpen $ \msg -> do
-        let uri = msg ^. L.params . L.textDocument . L.uri
+        let uri = canonicalUri (msg ^. L.params . L.textDocument . L.uri)
             ver = fromIntegral (msg ^. L.params . L.textDocument . L.version)
         debug ("didOpen " <> getUri uri <> " version " <> tshow ver)
         edited uri ver
     , notificationHandler SMethod_TextDocumentDidChange $ \msg -> do
-        let uri = msg ^. L.params . L.textDocument . L.uri
+        let uri = canonicalUri (msg ^. L.params . L.textDocument . L.uri)
             ver = fromIntegral (msg ^. L.params . L.textDocument . L.version)
         debug ("didChange " <> getUri uri <> " version " <> tshow ver)
         edited uri ver
     , notificationHandler SMethod_TextDocumentDidSave $ \msg ->
-        debug ("didSave " <> getUri (msg ^. L.params . L.textDocument . L.uri)) -- Agda already checked these contents
+        debug ("didSave " <> getUri (canonicalUri (msg ^. L.params . L.textDocument . L.uri))) -- Agda already checked these contents
     , notificationHandler SMethod_TextDocumentDidClose $ \msg -> do
         -- unsaved changes are gone: the files importing it go back to the saved one
-        let uri = msg ^. L.params . L.textDocument . L.uri
+        let uri = canonicalUri (msg ^. L.params . L.textDocument . L.uri)
         debug ("didClose " <> getUri uri)
         s <- asks shadow
         versions <- asks versions
@@ -224,28 +224,32 @@ handlers =
         pure ()
     , requestHandler SMethod_TextDocumentDefinition $ \req respond -> do
         let p = req ^. L.params
+            uri = canonicalUri (p ^. L.textDocument . L.uri)
         respond . Right =<< orForeign "textDocument/definition" p (InR (InR Null)) definitionBack
-          (maybe (InR (InR Null)) (InL . Definition . InL) <$> definition (p ^. L.textDocument . L.uri) (p ^. L.position))
+          (maybe (InR (InR Null)) (InL . Definition . InL) <$> definition uri (p ^. L.position))
     , requestHandler SMethod_TextDocumentHover $ \req respond -> do
         let p = req ^. L.params
+            uri = canonicalUri (p ^. L.textDocument . L.uri)
         respond . Right =<< orForeign "textDocument/hover" p (InR Null) hoverBack
-          (maybe (InR Null) InL <$> hover (p ^. L.textDocument . L.uri) (p ^. L.position))
+          (maybe (InR Null) InL <$> hover uri (p ^. L.position))
     , requestHandler SMethod_TextDocumentCompletion $ \req respond -> do
         let p = req ^. L.params
+            uri = canonicalUri (p ^. L.textDocument . L.uri)
         respond . Right =<< orForeign "textDocument/completion" p (InR (InR Null)) completionBack
-          (InL <$> completion (p ^. L.textDocument . L.uri) (p ^. L.position))
+          (InL <$> completion uri (p ^. L.position))
     , requestHandler SMethod_TextDocumentCodeAction $ \req respond -> do
         let p = req ^. L.params
-        respond . Right . InL =<< codeActions (p ^. L.textDocument . L.uri) (p ^. L.range) (p ^. L.context . L.diagnostics)
+            uri = canonicalUri (p ^. L.textDocument . L.uri)
+        respond . Right . InL =<< codeActions uri (p ^. L.range) (p ^. L.context . L.diagnostics)
     , requestHandler SMethod_WorkspaceExecuteCommand $ \req respond -> do
         let p = req ^. L.params
         case (p ^. L.command, traverse Aeson.fromJSON (maybe [] id (p ^. L.arguments))) of
           (c, Aeson.Success (Aeson.String u : Aeson.Number g : Aeson.String cmd : rest)) | c == goalCommandName -> do
             -- the editor may have asked for the input (the hole being empty)
-            runGoalCommand (Uri u) (round g) cmd (case drop 1 rest of Aeson.String i : _ -> Just i; _ -> Nothing)
+            runGoalCommand (canonicalUri (Uri u)) (round g) cmd (case drop 1 rest of Aeson.String i : _ -> Just i; _ -> Nothing)
             respond (Right (InR Null))
           (c, Aeson.Success [Aeson.String u, Aeson.String mode, Aeson.String expr]) | c == WorkspaceAction.computeCommandName -> do
-            respond . Right . InL =<< runCompute (Uri u) mode expr
+            respond . Right . InL =<< runCompute (canonicalUri (Uri u)) mode expr
           _ -> respond (Left (TResponseError (InR ErrorCodes_InvalidParams) "unknown command" Nothing))
     , requestHandler SMethod_CompletionItemResolve $ \req respond ->
         respond . Right =<< resolveItem (req ^. L.params)
@@ -353,9 +357,10 @@ publish uri = do
 -- | A document's text, the offset of a position in it, and what its last load said.
 at :: Uri -> Position -> MaybeT ServerM (Rope, Int, Document)
 at uri pos = do
+  let keyUri = canonicalUri uri
   text <- MaybeT (fmap (^. file_text) <$> getVirtualFile (toNormalizedUri uri))
   off <- hoistMaybe (offsetOf pos text)
-  doc <- MaybeT (Map.lookup uri <$> (liftIO . readMVar =<< asks documents))
+  doc <- MaybeT (Map.lookup keyUri <$> (liftIO . readMVar =<< asks documents))
   pure (text, off, doc)
 
 -- | Where the name at a position is defined, as of the document's last load.
@@ -488,8 +493,9 @@ inferType uri (n : ns) = do
 -- without listing it. And, anywhere, writing @?@-holes as @{! !}@.
 codeActions :: Uri -> Range -> [Diagnostic] -> ServerM [Command |? CodeAction]
 codeActions uri cursor ds = do
+  let keyUri = canonicalUri uri
   rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
-  loaded <- Map.lookup uri <$> (liftIO . readMVar =<< asks documents)
+  loaded <- Map.lookup keyUri <$> (liftIO . readMVar =<< asks documents)
   let doc = Rope.toText rope
       -- the holes of the last load that are still a ?
       questions =
@@ -574,8 +580,9 @@ goalCommandName = "agdalicious.goal"
 -- its responses say: edit the document, or show a message.
 runGoalCommand :: Uri -> Int -> T.Text -> Maybe T.Text -> ServerM ()
 runGoalCommand uri g cmd input = do
+  let keyUri = canonicalUri uri
   rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
-  loaded <- Map.lookup uri <$> (liftIO . readMVar =<< asks documents)
+  loaded <- Map.lookup keyUri <$> (liftIO . readMVar =<< asks documents)
   let holes = maybe [] Doc.goals loaded
       hole n = listToMaybe [CodeAction.Hole (rangeOf (goalFrom h) (goalTo h) rope) (holeContents (slice (goalFrom h) (goalTo h) rope)) | h <- holes, goal h == n]
   let tell kind = sendNotification SMethod_WindowShowMessage . ShowMessageParams kind
@@ -742,7 +749,7 @@ inScope uri text qualified = do
       missing = nub [Completion.module_ i | i <- is, not (Map.member (Completion.module_ i) known)]
   unless (null missing) $ withRunInIO $ \inIO ->
     void (async (inIO (for_ missing (exports uri docText))))
-  doc <- Map.lookup uri <$> liftIO (readMVar documents)
+  doc <- Map.lookup (canonicalUri uri) <$> liftIO (readMVar documents)
   let typeIn names n = maybe "" id (lookup n names)
       imported =
         [ (q <> n, typeIn names n)
@@ -854,6 +861,12 @@ debugIO = Log.debug . T.unpack
 
 tshow :: Show a => a -> T.Text
 tshow = T.pack . show
+
+-- | One canonical spelling of a URI, so that maps keyed by URI agree
+-- regardless of how an editor percent-encodes it (VS Code sends
+-- @file:///c%3A/...@, while normalized URIs use @file:///C:/...@).
+canonicalUri :: Uri -> Uri
+canonicalUri = fromNormalizedUri . toNormalizedUri
 
 -- * Foreign code
 
@@ -967,7 +980,7 @@ orForeign ::
   (Aeson.ToJSON params, Aeson.FromJSON result, L.HasTextDocument params TextDocumentIdentifier, L.HasPosition params Position) =>
   T.Text -> params -> result -> (Uri -> Synced -> result -> ServerM result) -> ServerM result -> ServerM result
 orForeign method p none back agda = do
-  let uri = p ^. L.textDocument . L.uri
+  let uri = canonicalUri (p ^. L.textDocument . L.uri)
   foreignAt uri (p ^. L.position) >>= \case
     Nothing -> agda
     Just (s, vp) ->
