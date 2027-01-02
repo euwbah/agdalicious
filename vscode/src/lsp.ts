@@ -5,6 +5,7 @@
 //     is in the hole and the hole is empty, ask for it first.
 //   * agdalicious.compute: evaluate an expression in the scope of a document
 //     (asked for if not given), and show what it came to.
+import * as cp from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
@@ -41,6 +42,7 @@ interface ComputeReply {
 
 export class Lsp implements vscode.Disposable {
   private client: LanguageClient | undefined;
+  private process: cp.ChildProcess | undefined;
   private readonly output = vscode.window.createOutputChannel("agdalicious");
   private readonly subscriptions: vscode.Disposable[] = [this.output];
 
@@ -73,7 +75,23 @@ export class Lsp implements vscode.Disposable {
     }
     const [command, ...args] = this.serverCommand(config);
     this.output.appendLine(`starting ${[command, ...args].join(" ")}`);
-    const serverOptions: ServerOptions = { command, args };
+    const serverOptions: ServerOptions = () => {
+      const child = cp.spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+      this.process = child;
+      child.once("exit", () => {
+        if (this.process === child) {
+          this.process = undefined;
+        }
+      });
+      return new Promise((resolve, reject) => {
+        child.once("error", reject);
+        child.once("spawn", () => {
+          child.removeListener("error", reject);
+          child.on("error", (err) => this.output.appendLine(`server process error: ${String(err)}`));
+          resolve({ process: child, detached: false });
+        });
+      });
+    };
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: "file", language: "agda" }],
       initializationOptions: {
@@ -164,16 +182,58 @@ export class Lsp implements vscode.Disposable {
     }
   }
 
-  async restart(): Promise<void> {
+  /**
+   * Stop the language server and wait for its process to exit, so its
+   * executable is not locked (notably on Windows) before a rebuild.
+   * Returns whether there was a server to stop.
+   */
+  async stop(): Promise<boolean> {
     const old = this.client;
+    const child = this.process;
     this.client = undefined;
+    const wasRunning = old !== undefined || child !== undefined;
     if (old !== undefined) {
       try {
         await old.dispose(2000);
       } catch {
-        // it did not stop in time: it is gone anyway
+        // it did not stop in time: kill the process below
       }
     }
+    if (child !== undefined && child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        let timer: NodeJS.Timeout | undefined;
+        const finish = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          resolve();
+        };
+        child.once("exit", finish);
+        try {
+          child.kill();
+        } catch {
+          finish();
+          return;
+        }
+        timer = setTimeout(finish, 2000);
+      });
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+    if (this.process === child) {
+      this.process = undefined;
+    }
+    return wasRunning;
+  }
+
+  async restart(): Promise<void> {
+    await this.stop();
     await this.start();
     if (this.running) {
       void vscode.window.showInformationMessage("agdalicious: restarted the server");
@@ -196,7 +256,7 @@ export class Lsp implements vscode.Disposable {
   }
 
   dispose(): void {
-    void this.client?.dispose();
+    void this.stop();
     for (const s of this.subscriptions) {
       s.dispose();
     }

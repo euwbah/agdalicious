@@ -31,6 +31,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("agdalicious.computeShow", evaluate("UseShowInstance")),
     // :AgdaRestart
     vscode.commands.registerCommand("agdalicious.restart", () => lsp.restart()),
+    // :AgdaStop
+    vscode.commands.registerCommand("agdalicious.stop", async () => {
+      const wasRunning = await lsp.stop();
+      void vscode.window.showInformationMessage(
+        wasRunning ? "agdalicious: stopped the server" : "agdalicious: the server is not running",
+      );
+    }),
     // :AgdaInfo [toggle|open|close]
     vscode.commands.registerCommand("agdalicious.info.toggle", () => infoview.toggle()),
     vscode.commands.registerCommand("agdalicious.info.open", () => infoview.open()),

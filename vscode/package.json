@@ -284,6 +284,11 @@
         "command": "agdalicious.restart",
         "title": "Restart (the language server)",
         "category": "Agda"
+      },
+      {
+        "command": "agdalicious.stop",
+        "title": "Stop (the language server)",
+        "category": "Agda"
       }
     ],
     "menus": {
