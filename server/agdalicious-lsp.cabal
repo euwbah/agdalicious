@@ -33,6 +33,7 @@ library
     Agdalicious.Hover
     Agdalicious.Infoview
     Agdalicious.Libraries
+    Agdalicious.Log
     Agdalicious.Manual
     Agdalicious.Server
     Agdalicious.Shadow

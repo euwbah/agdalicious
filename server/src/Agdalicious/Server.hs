@@ -19,6 +19,7 @@ module Agdalicious.Server (run) where
 
 import Agdalicious.Agda (Agda)
 import Agdalicious.Agda qualified as Agda
+import Agdalicious.Log qualified as Log
 import Agdalicious.Client (Client)
 import Agdalicious.Client qualified as Client
 import Agdalicious.CodeAction qualified as CodeAction
@@ -55,7 +56,6 @@ import Data.Bifunctor (first)
 import Data.Char (isAlphaNum, isAsciiLower)
 import Data.Foldable (for_)
 import System.FilePath (takeBaseName, takeDirectory, (<.>), (</>))
-import System.IO (hPutStrLn, stderr)
 import Data.List (isPrefixOf, nub, sortOn)
 import Data.Traversable (for)
 import Control.Exception (IOException, SomeException, try)
@@ -850,7 +850,7 @@ debug :: T.Text -> ServerM ()
 debug = liftIO . debugIO
 
 debugIO :: T.Text -> IO ()
-debugIO t = hPutStrLn stderr ("[Debug] agdalicious: " <> T.unpack t)
+debugIO = Log.debug . T.unpack
 
 tshow :: Show a => a -> T.Text
 tshow = T.pack . show

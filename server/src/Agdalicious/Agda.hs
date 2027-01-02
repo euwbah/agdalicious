@@ -4,6 +4,7 @@
 -- reloading a file only re-checks what changed.
 module Agdalicious.Agda (Agda, start, command, knows, invalidate) where
 
+import Agdalicious.Log qualified as Log
 import Control.Concurrent.MVar
 import Control.Exception (onException)
 import Control.Lens ((^?))
@@ -59,10 +60,10 @@ command Agda {handles, loaded, generation} file cmd = withMVar handles $ \(i, o)
   let send c = hPutStrLn i ("IOTCM " <> show file <> " NonInteractive Indirect (" <> c <> ")") >> hFlush i
       batch = untilPrompt o >>= parse
       -- An idle Cmd_abort prints nothing, so mark the end with a version request.
-      resync = debug "agda: resynchronizing after cancelled command" >> send "Cmd_abort" >> send "Cmd_show_version" >> drain
+      resync = Log.debug "agda: resynchronizing after cancelled command" >> send "Cmd_abort" >> send "Cmd_show_version" >> drain
       drain = batch >>= \rs -> unless (any (\r -> r ^? key "info" . key "kind" == Just "Version") rs) drain
       run c = do
-        debug ("agda: run " <> c <> " on " <> show file)
+        Log.debug ("agda: run " <> c <> " on " <> show file)
         rs <-
           if "Cmd_load" `isPrefixOf` c
             then do
@@ -73,17 +74,14 @@ command Agda {handles, loaded, generation} file cmd = withMVar handles $ \(i, o)
               writeIORef loaded (if startGen == now then Just (file, now) else Nothing)
               pure rs
             else send c >> batch `onException` resync
-        debug ("agda: done " <> c <> " (" <> show (length rs) <> " responses)")
+        Log.debug ("agda: done " <> c <> " (" <> show (length rs) <> " responses)")
         pure rs
   state <- readIORef loaded
   gen <- readIORef generation
   when (not ("Cmd_load" `isPrefixOf` cmd) && state /= Just (file, gen)) $ do
-    debug ("agda: " <> show file <> " is not loaded at the current generation; loading first")
+    Log.debug ("agda: " <> show file <> " is not loaded at the current generation; loading first")
     () <$ run ("Cmd_load " <> show file <> " []")
   run cmd
-
-debug :: String -> IO ()
-debug message = hPutStrLn stderr ("[Debug] agdalicious: " <> message)
 
 -- | Retrieves a temporary valid absolute file path of an agda file that is (almost) guaranteed to
 -- not exist.
