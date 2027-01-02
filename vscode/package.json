@@ -62,6 +62,12 @@
           "default": [],
           "markdownDescription": "The command (and its arguments) that starts agdalicious-lsp. Empty (the default): the server that comes with the extension, or, on platforms it comes without, `agdalicious-lsp` from `PATH`. Changing it restarts the server."
         },
+        "agdalicious.debounce": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "description": "Milliseconds to wait after the last change before loading the document in Agda. Changing it restarts the server."
+        },
         "agdalicious.foreign": {
           "type": "object",
           "default": {},

@@ -2,7 +2,7 @@
 --
 -- Keeping one process alive lets Agda reuse already-checked imports, so
 -- reloading a file only re-checks what changed.
-module Agdalicious.Agda (Agda, start, command, knows) where
+module Agdalicious.Agda (Agda, start, command, knows, invalidate) where
 
 import Control.Concurrent.MVar
 import Control.Exception (onException)
@@ -22,9 +22,14 @@ import System.FilePath ((</>))
 import System.IO
 import System.Process
 
--- | stdin/stdout of the process, and the file it loaded last (if it is
--- certain); the lock makes commands run one at a time.
-newtype Agda = Agda (MVar (Handle, Handle, IORef (Maybe FilePath)))
+-- | stdin/stdout of the process, the file and generation it loaded last (if
+-- it is certain), and the current generation (bumped when a shadow file
+-- changes); the lock makes commands run one at a time.
+data Agda = Agda
+  { handles :: MVar (Handle, Handle)
+  , loaded :: IORef (Maybe (FilePath, Int))
+  , generation :: IORef Int
+  }
 
 start :: IO Agda
 start = do
@@ -32,7 +37,12 @@ start = do
     createProcess (proc "agda" ["--interaction-json"]) {std_in = CreatePipe, std_out = CreatePipe}
   mapM_ (`hSetEncoding` utf8) [i, o]
   _ <- untilPrompt o
-  Agda <$> (newMVar . (i,o,) =<< newIORef Nothing)
+  Agda <$> newMVar (i, o) <*> newIORef Nothing <*> newIORef 0
+
+-- | The shadow copy of a file changed: forget what was loaded, so the next
+-- command reloads the current contents first.
+invalidate :: Agda -> IO ()
+invalidate Agda {generation} = atomicModifyIORef' generation (\g -> (g + 1, ()))
 
 -- | Run an interaction command (e.g. @Cmd_load "/x/A.agda" []@) for a file
 -- and return Agda's responses, with highlighting (@info.payload@ of each
@@ -45,22 +55,35 @@ start = do
 -- Cancelling the calling thread (e.g. with 'Control.Concurrent.Async.cancel')
 -- aborts the command in Agda too, and leaves the process ready for the next one.
 command :: Agda -> FilePath -> String -> IO [Aeson.Value]
-command (Agda lock) file cmd = withMVar lock $ \(i, o, loaded) -> do
+command Agda {handles, loaded, generation} file cmd = withMVar handles $ \(i, o) -> do
   let send c = hPutStrLn i ("IOTCM " <> show file <> " NonInteractive Indirect (" <> c <> ")") >> hFlush i
       batch = untilPrompt o >>= parse
       -- An idle Cmd_abort prints nothing, so mark the end with a version request.
-      resync = send "Cmd_abort" >> send "Cmd_show_version" >> drain
+      resync = debug "agda: resynchronizing after cancelled command" >> send "Cmd_abort" >> send "Cmd_show_version" >> drain
       drain = batch >>= \rs -> unless (any (\r -> r ^? key "info" . key "kind" == Just "Version") rs) drain
-      run c
-        | "Cmd_load" `isPrefixOf` c = do
-            writeIORef loaded Nothing -- until it is done
-            rs <- send c >> batch `onException` resync
-            rs <$ writeIORef loaded (Just file)
-        | otherwise = send c >> batch `onException` resync
-  current <- readIORef loaded
-  when (not ("Cmd_load" `isPrefixOf` cmd) && current /= Just file) $
+      run c = do
+        debug ("agda: run " <> c <> " on " <> show file)
+        rs <-
+          if "Cmd_load" `isPrefixOf` c
+            then do
+              writeIORef loaded Nothing -- until it is done
+              startGen <- readIORef generation
+              rs <- send c >> batch `onException` resync
+              now <- readIORef generation
+              writeIORef loaded (if startGen == now then Just (file, now) else Nothing)
+              pure rs
+            else send c >> batch `onException` resync
+        debug ("agda: done " <> c <> " (" <> show (length rs) <> " responses)")
+        pure rs
+  state <- readIORef loaded
+  gen <- readIORef generation
+  when (not ("Cmd_load" `isPrefixOf` cmd) && state /= Just (file, gen)) $ do
+    debug ("agda: " <> show file <> " is not loaded at the current generation; loading first")
     () <$ run ("Cmd_load " <> show file <> " []")
   run cmd
+
+debug :: String -> IO ()
+debug message = hPutStrLn stderr ("[Debug] agdalicious: " <> message)
 
 -- | Retrieves a temporary valid absolute file path of an agda file that is (almost) guaranteed to
 -- not exist.
@@ -76,7 +99,7 @@ probePath = do
 -- "cannot read" is a substring of the returned response. Otherwise, a different file not found
 -- error message is returned instead.
 knows :: Agda -> String -> IO Bool
-knows (Agda lock) cmd = withMVar lock $ \(i, o, loaded) -> do
+knows Agda {handles, loaded} cmd = withMVar handles $ \(i, o) -> do
   path <- probePath
   hPutStrLn i ("IOTCM " <> show path <> " None Direct (" <> cmd <> ")") >> hFlush i
   out <- untilPrompt o

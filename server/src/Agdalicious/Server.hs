@@ -37,7 +37,8 @@ import Agdalicious.Libraries qualified as Libraries
 import Agdalicious.WorkspaceAction qualified as WorkspaceAction
 import Agdalicious.Shadow (Shadow)
 import Agdalicious.Shadow qualified as Shadow
-import Control.Concurrent.Async (Async, async, cancel)
+import Control.Concurrent (threadDelay)
+import Control.Concurrent.Async (Async, async)
 import Control.Concurrent.MVar
 import Control.Lens ((%~), (&), (.~), (?~), (^.), (^..), (^?))
 import Control.Monad.IO.Class (liftIO)
@@ -54,16 +55,19 @@ import Data.Bifunctor (first)
 import Data.Char (isAlphaNum, isAsciiLower)
 import Data.Foldable (for_)
 import System.FilePath (takeBaseName, takeDirectory, (<.>), (</>))
+import System.IO (hPutStrLn, stderr)
 import Data.List (isPrefixOf, nub, sortOn)
 import Data.Traversable (for)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, SomeException, try)
 import Data.Maybe (catMaybes, isNothing, listToMaybe, mapMaybe, maybeToList)
 import Data.Map.Strict qualified as Map
 import Data.Proxy (Proxy (..))
 import Data.Text qualified as T
 import Data.Text.IO.Utf8 qualified as T
+import Data.Word (Word64)
 import Data.Text.Mixed.Rope (Rope)
 import Data.Text.Mixed.Rope qualified as Rope
+import GHC.Clock (getMonotonicTimeNSec)
 import Language.LSP.Protocol.Lens qualified as L
 import Language.LSP.Protocol.Message
 import Language.LSP.Protocol.Types
@@ -82,6 +86,7 @@ run = Shadow.with $ \shadow -> do
       <$> pure shadow
       <*> newMVar mempty
       <*> newMVar mempty
+      <*> newMVar mempty
       <*> Libraries.config
       <*> newMVar mempty
       <*> newMVar mempty
@@ -94,7 +99,7 @@ run = Shadow.with $ \shadow -> do
     ServerDefinition
       { parseConfig = parseSettings
       , onConfigChange = const (pure ())
-      , defaultConfig = Config Foreign.defaultBackends
+      , defaultConfig = Config Foreign.defaultBackends defaultDebounce
       , configSection = "agdalicious"
       , doInitialize = \env _req -> pure (Right env)
       , staticHandlers = const handlers
@@ -121,8 +126,10 @@ data State = State
   { agda :: Agda
   , shadow :: Shadow
   -- ^ the mirror Agda reads documents from
-  , running :: MVar (Map.Map Uri (Async ()))
-  -- ^ the load currently running for each document
+  , running :: MVar (Map.Map Uri (Async (), Bool, Word64))
+  -- ^ the load worker for each document, whether a load is wanted, and when it was last requested (ns)
+  , versions :: MVar (Map.Map Uri Int)
+  -- ^ the latest version of each open document
   , documents :: MVar (Map.Map Uri Document)
   -- ^ what each document's last load said about it
   , libraryConfig :: Libraries.Config
@@ -160,13 +167,22 @@ data Synced = Synced
 -- @{"foreign": {"GHC": {"command": ["hls", "--lsp"]}, "JS": null}}@; a
 -- backend's @languageId@ and file @extension@ are its name in lower case
 -- unless given.
-newtype Config = Config {backends :: Map.Map T.Text Foreign.Backend}
+data Config = Config
+  { backends :: Map.Map T.Text Foreign.Backend
+  , debounce :: Int
+  -- ^ milliseconds to wait after the last change before loading a document
+  }
+
+-- | Default delay before reloading a changed document, in milliseconds.
+defaultDebounce :: Int
+defaultDebounce = 300
 
 parseSettings :: Config -> Aeson.Value -> Either T.Text Config
 parseSettings c Aeson.Null = Right c
 parseSettings _ v = first T.pack . flip parseEither v $ Aeson.withObject "settings" $ \o -> do
   given <- o Aeson..:? "foreign" Aeson..!= mempty
-  pure (Config (Map.mapWithKey complete (Map.mapMaybe id (given <> fmap Just Foreign.defaultBackends))))
+  wait <- o Aeson..:? "debounce" Aeson..!= defaultDebounce
+  pure (Config (Map.mapWithKey complete (Map.mapMaybe id (given <> fmap Just Foreign.defaultBackends))) (max 0 wait))
   where
     complete b be =
       be
@@ -182,16 +198,25 @@ handlers =
   mconcat
     [ notificationHandler SMethod_Initialized $ \_ ->
         logInfo "agdalicious-lsp initialized"
-    , notificationHandler SMethod_TextDocumentDidOpen $ \msg ->
-        edited (msg ^. L.params . L.textDocument . L.uri)
-    , notificationHandler SMethod_TextDocumentDidChange $ \msg ->
-        edited (msg ^. L.params . L.textDocument . L.uri)
-    , notificationHandler SMethod_TextDocumentDidSave $ \_ ->
-        pure () -- Agda already checked these contents
+    , notificationHandler SMethod_TextDocumentDidOpen $ \msg -> do
+        let uri = msg ^. L.params . L.textDocument . L.uri
+            ver = fromIntegral (msg ^. L.params . L.textDocument . L.version)
+        debug ("didOpen " <> getUri uri <> " version " <> tshow ver)
+        edited uri ver
+    , notificationHandler SMethod_TextDocumentDidChange $ \msg -> do
+        let uri = msg ^. L.params . L.textDocument . L.uri
+            ver = fromIntegral (msg ^. L.params . L.textDocument . L.version)
+        debug ("didChange " <> getUri uri <> " version " <> tshow ver)
+        edited uri ver
+    , notificationHandler SMethod_TextDocumentDidSave $ \msg ->
+        debug ("didSave " <> getUri (msg ^. L.params . L.textDocument . L.uri)) -- Agda already checked these contents
     , notificationHandler SMethod_TextDocumentDidClose $ \msg -> do
         -- unsaved changes are gone: the files importing it go back to the saved one
         let uri = msg ^. L.params . L.textDocument . L.uri
+        debug ("didClose " <> getUri uri)
         s <- asks shadow
+        versions <- asks versions
+        liftIO $ modifyMVar_ versions (pure . Map.delete uri)
         for_ (uriToFilePath uri) (liftIO . Shadow.restore s)
         closeForeign uri
         reloadOpen uri
@@ -241,16 +266,20 @@ handlers =
 -- it, then the other open documents, as they may import it. Agda only
 -- re-checks the modules whose sources (or imports) changed, so this is cheap
 -- for documents that don't depend on it.
-edited :: Uri -> ServerM ()
-edited uri = do
-  State {shadow, exported} <- asks id
+edited :: Uri -> Int -> ServerM ()
+edited uri ver = do
+  State {agda, shadow, exported, versions} <- asks id
   file <- getVirtualFile (toNormalizedUri uri)
   for_ ((,) <$> uriToFilePath uri <*> file) $ \(f, vf) -> liftIO $ do
+    debugIO ("edited: saving shadow copy " <> T.pack f)
     Shadow.write shadow f (virtualFileText vf)
+    Agda.invalidate agda
     -- what its module exports may have changed
     for_ (Source.moduleName (Source.moduleOf (T.lines (virtualFileText vf)))) $ \m ->
       modifyMVar_ exported (pure . Map.delete m)
+  liftIO $ modifyMVar_ versions (pure . Map.insert uri ver)
   for_ file (syncForeign uri . virtualFileText)
+  debug ("edited: reload open documents after " <> getUri uri <> " version " <> tshow ver)
   reloadOpen uri
 
 -- | Reload every open document, starting with @uri@ if it is one of them.
@@ -263,22 +292,45 @@ reloadOpen uri = do
 -- warnings as diagnostics.
 load :: Uri -> ServerM ()
 load uri = for_ (uriToFilePath uri) $ \file -> do
-  State {agda, shadow, documents, agdaDiagnostics} <- asks id
+  State {agda, shadow, documents, agdaDiagnostics, versions} <- asks id
+  version <- liftIO (Map.lookup uri <$> readMVar versions)
   let copy = Shadow.path shadow file
+  debug ("load: start " <> getUri uri <> " version " <> maybe "?" tshow version)
   responses <- liftIO (Agda.command agda copy ("Cmd_load " <> show copy <> " []"))
-  -- a load that fails early has no highlighting: keep what the previous one said then
-  let doc = Doc.fromResponses responses
-      unshadow t = t {site = first (\p -> maybe p id (Shadow.unshadow shadow p)) <$> site t}
-      paths =
-        PathMapping
-          { toOriginalPath = \raw -> maybe (T.unpack raw) id (Shadow.unshadow shadow (T.unpack raw))
-          , toOriginalText = Shadow.unshadowText shadow
-          }
-  unless (null (Doc.tokens doc)) . liftIO $
-    modifyMVar_ documents (pure . Map.insert uri doc {Doc.tokens = map unshadow (Doc.tokens doc)})
-  liftIO . modifyMVar_ agdaDiagnostics . (pure .) . Map.insert uri $
-    DiagnosticsParsing.diagnosticsOf paths file responses
-  publish uri
+  -- the document may have changed again while Agda was checking: discard
+  -- this stale result and let the queued reload handle the new version
+  current <- liftIO (Map.lookup uri <$> readMVar versions)
+  if version == current && version /= Nothing
+    then do
+      -- a load that fails early has no highlighting: keep what the previous one said then
+      let doc = Doc.fromResponses responses
+          unshadow t = t {site = first (\p -> maybe p id (Shadow.unshadow shadow p)) <$> site t}
+          paths =
+            PathMapping
+              { toOriginalPath = \raw -> maybe (T.unpack raw) id (Shadow.unshadow shadow (T.unpack raw))
+              , toOriginalText = Shadow.unshadowText shadow
+              }
+          diagnostics = DiagnosticsParsing.diagnosticsOf paths file responses
+      debug
+        ( "load: done "
+            <> getUri uri
+            <> " version "
+            <> maybe "?" tshow version
+            <> " (" <> tshow (length (Doc.tokens doc)) <> " tokens, "
+            <> tshow (length (Doc.goals doc)) <> " goals, "
+            <> tshow (length diagnostics) <> " diagnostics)"
+        )
+      unless (null (Doc.tokens doc)) . liftIO $
+        modifyMVar_ documents (pure . Map.insert uri doc {Doc.tokens = map unshadow (Doc.tokens doc)})
+      liftIO . modifyMVar_ agdaDiagnostics . (pure .) . Map.insert uri $ diagnostics
+      publish uri
+    else
+      debug
+        ( "load: discard stale result for "
+            <> getUri uri
+            <> " (expected version " <> maybe "?" tshow version
+            <> ", now " <> maybe "?" tshow current <> ")"
+        )
 
 -- | Publish a document's diagnostics: Agda's, and those the language servers
 -- of its foreign code have.
@@ -294,7 +346,9 @@ publish uri = do
         , d <- reports s
         , Just r <- [Foreign.reported (contents s) (d ^. L.range)]
         ]
-  sendNotification SMethod_TextDocumentPublishDiagnostics (PublishDiagnosticsParams uri Nothing (fromAgda <> fromServers))
+      diagnostics = fromAgda <> fromServers
+  debug ("publish diagnostics for " <> getUri uri <> " (" <> tshow (length diagnostics) <> ")")
+  sendNotification SMethod_TextDocumentPublishDiagnostics (PublishDiagnosticsParams uri Nothing diagnostics)
 
 -- | A document's text, the offset of a position in it, and what its last load said.
 at :: Uri -> Position -> MaybeT ServerM (Rope, Int, Document)
@@ -713,6 +767,7 @@ inScope uri text qualified = do
 query :: Uri -> String -> ServerM [Aeson.Value]
 query uri cmd = do
   State {agda, shadow} <- asks id
+  debug ("query " <> getUri uri <> ": " <> T.pack cmd)
   case uriToFilePath uri of
     Nothing -> pure []
     Just f -> liftIO (Agda.command agda (Shadow.path shadow f) cmd)
@@ -723,14 +778,56 @@ textOf f =
   getVirtualFile (toNormalizedUri (filePathToUri f))
     >>= maybe (liftIO (Rope.fromText <$> T.readFile f)) (pure . (^. file_text))
 
--- | Load a file in the background, cancelling a load of it that is still
--- running, so only the newest contents get checked.
+data LoadAction = LoadNow | LoadWait Int | LoadStop
+
+-- | Ask for a document to be loaded in the background. A load already
+-- running is allowed to finish (cancelling it mid-command can desynchronize
+-- the Agda process); the worker waits for the debounce interval after the
+-- last request before loading the newest contents.
 reload :: Uri -> ServerM ()
 reload uri = do
   r <- asks running
-  withRunInIO $ \inIO -> modifyMVar_ r $ \m -> do
-    new <- async (for_ (Map.lookup uri m) cancel >> inIO (load uri))
-    pure (Map.insert uri new m)
+  now <- liftIO getMonotonicTimeNSec
+  withRunInIO $ \inIO -> modifyMVar_ r $ \m ->
+    case Map.lookup uri m of
+      Just (a, _, _) -> do
+        debugIO ("reload: worker already running for " <> getUri uri <> "; marked pending")
+        pure (Map.insert uri (a, True, now) m)
+      Nothing -> do
+        debugIO ("reload: starting load worker for " <> getUri uri)
+        a <- async (inIO (loadWorker uri))
+        pure (Map.insert uri (a, True, now) m)
+
+-- | The background worker for a document: wait for the debounce interval,
+-- load the newest contents, and stop once no further load is wanted.
+loadWorker :: Uri -> ServerM ()
+loadWorker uri = do
+  r <- asks running
+  Config {debounce} <- getConfig
+  debug ("worker: started for " <> getUri uri <> " (debounce " <> tshow debounce <> " ms)")
+  let loop = do
+        now <- liftIO getMonotonicTimeNSec
+        action <- liftIO . modifyMVar r $ \m ->
+          case Map.lookup uri m of
+            Just (a, True, requestedAt) ->
+              let elapsed = fromIntegral ((now - requestedAt) `div` 1_000_000) :: Int
+              in if elapsed >= debounce
+                   then pure (Map.insert uri (a, False, requestedAt) m, LoadNow)
+                   else pure (m, LoadWait (debounce - elapsed))
+            _ -> pure (Map.delete uri m, LoadStop)
+        case action of
+          LoadNow -> do
+            debug ("worker: loading " <> getUri uri)
+            result <- (withRunInIO $ \inIO -> try (inIO (load uri))) :: ServerM (Either SomeException ())
+            for_ (either (Just . T.pack . show) (const Nothing) result) $ \err ->
+              logInfo ("agdalicious-lsp: load failed: " <> err)
+            loop
+          LoadWait ms -> do
+            debug ("worker: debouncing " <> getUri uri <> " for " <> tshow ms <> " ms")
+            liftIO (threadDelay (ms * 1000))
+            loop
+          LoadStop -> debug ("worker: stopping for " <> getUri uri)
+  loop
 
 -- | Compute the infoview contents at a position. Placeholder for now.
 infoview :: InfoviewParams -> ServerM InfoviewResult
@@ -744,12 +841,19 @@ infoview InfoviewParams {textDocument, position} =
           , "line " <> tshow (position ^. L.line + 1) <> ", col " <> tshow (position ^. L.character + 1)
           ]
       }
-  where
-    tshow = T.pack . show
 
 logInfo :: T.Text -> ServerM ()
 logInfo t =
   sendNotification SMethod_WindowLogMessage (LogMessageParams MessageType_Info t)
+
+debug :: T.Text -> ServerM ()
+debug = liftIO . debugIO
+
+debugIO :: T.Text -> IO ()
+debugIO t = hPutStrLn stderr ("[Debug] agdalicious: " <> T.unpack t)
+
+tshow :: Show a => a -> T.Text
+tshow = T.pack . show
 
 -- * Foreign code
 

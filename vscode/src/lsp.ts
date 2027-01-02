@@ -49,7 +49,11 @@ export class Lsp implements vscode.Disposable {
     this.subscriptions.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
         // the server only reads these when it starts
-        if (e.affectsConfiguration("agdalicious.lsp") || e.affectsConfiguration("agdalicious.foreign")) {
+        if (
+          e.affectsConfiguration("agdalicious.lsp") ||
+          e.affectsConfiguration("agdalicious.foreign") ||
+          e.affectsConfiguration("agdalicious.debounce")
+        ) {
           void this.restart();
         }
       }),
@@ -72,7 +76,12 @@ export class Lsp implements vscode.Disposable {
     const serverOptions: ServerOptions = { command, args };
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: "file", language: "agda" }],
-      initializationOptions: { agdalicious: { foreign: config.get("foreign", {}) } },
+      initializationOptions: {
+        agdalicious: {
+          foreign: config.get("foreign", {}),
+          debounce: config.get("debounce", 300),
+        },
+      },
       outputChannel: this.output,
       middleware: {
         executeCommand: (cmd, cmdArgs, next) => {

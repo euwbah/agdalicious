@@ -3,11 +3,15 @@ local M = {}
 M.name = "agdalicious"
 
 function M.start(buf, config)
+  local options = { debounce = config.debounce or 300 }
+  -- (an empty table would be sent as a JSON array)
+  if next(config.foreign) then
+    options.foreign = config.foreign
+  end
   return vim.lsp.start({
     name = M.name,
     cmd = config.cmd,
-    -- (an empty table would be sent as a JSON array)
-    init_options = next(config.foreign) and { agdalicious = { foreign = config.foreign } } or nil,
+    init_options = { agdalicious = options },
     root_dir = vim.fs.root(buf, function(name)
       return name:match("%.agda%-lib$") ~= nil or name == ".git"
     end) or vim.fs.dirname(vim.api.nvim_buf_get_name(buf)),

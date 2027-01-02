@@ -17,6 +17,7 @@ import Data.Text qualified as T
 import Data.Text.IO.Utf8 qualified as T
 import System.Directory
 import System.FilePath
+import System.IO (hPutStrLn, stderr)
 import System.Process (getCurrentPid)
 #ifdef mingw32_HOST_OS
 import System.Exit (ExitCode (..))
@@ -39,7 +40,11 @@ with = bracket create (\(Shadow dir) -> removePathForcibly dir)
       let root = normalise dir
       removePathForcibly root
       createDirectory root
+      debug ("create mirror " <> root)
       pure (Shadow root)
+
+debug :: String -> IO ()
+debug message = hPutStrLn stderr ("[Debug] agdalicious shadow: " <> message)
 
 -- | The mirror's copy of an absolute path.
 --
@@ -98,21 +103,27 @@ unshadowText (Shadow dir) = replaceText (T.pack dir)
 write :: Shadow -> FilePath -> T.Text -> IO ()
 write shadow filePath content = do
   p <- guarded shadow filePath
+  debug ("write " <> filePath <> " (" <> show (T.length content) <> " chars) -> " <> p)
   expand shadow (takeDirectory (normalise filePath))
   removePathForcibly p -- the link: never write through to the original
   T.writeFile p content
+  debug ("wrote " <> p)
 
 -- | Point the mirror's copy of a file back at the original via symlink (or fallback)
 restore :: Shadow -> FilePath -> IO ()
 restore shadow filePath = do
   p <- guarded shadow filePath
+  debug ("restore " <> filePath <> " -> " <> p)
   expand shadow (takeDirectory (normalise filePath))
   removePathForcibly p
   linkFile (normalise filePath) p
 
 -- | Remove a file that is only in the mirror.
 remove :: Shadow -> FilePath -> IO ()
-remove shadow filePath = guarded shadow filePath >>= removePathForcibly
+remove shadow filePath = do
+  p <- guarded shadow filePath
+  debug ("remove " <> p)
+  removePathForcibly p
 
 -- | Refuse to touch anything outside the mirror.
 guarded :: Shadow -> FilePath -> IO FilePath
@@ -128,6 +139,7 @@ expand s d0 = do
   let d = normalise d0
       (key, parts) = splitVolume d
       root = volumeRoot key
+  debug ("expand " <> d)
   ensureVolumeRoot s root
   mapM_ (ensureDirectory s) (drop 1 (scanl (</>) root parts))
 
@@ -136,6 +148,7 @@ ensureVolumeRoot s root = do
   let copy = path s root
   exists <- doesDirectoryExist copy
   unless exists $ do
+    debug ("mirror volume root " <> root <> " -> " <> copy)
     createDirectoryIfMissing True copy
     mirror root copy
 
@@ -144,6 +157,7 @@ ensureDirectory s d = do
   let copy = path s d
   isLink <- pathIsSymbolicLink copy
   when isLink $ do
+    debug ("replace link with directory " <> copy)
     removeDirectoryLink copy
     createDirectory copy
     mirror d copy
@@ -154,7 +168,9 @@ ensureDirectory s d = do
 mirror :: FilePath -> FilePath -> IO ()
 mirror orig copy = do
   entries <- listDirectory orig
-  mapM_ linkEntry (filter (/= "_build") entries)
+  let kept = filter (/= "_build") entries
+  debug ("mirror " <> orig <> " -> " <> copy <> " (" <> show (length kept) <> " entries)")
+  mapM_ linkEntry kept
   where
     linkEntry e = do
       let src = orig </> e
@@ -166,29 +182,34 @@ mirror orig copy = do
 -- Windows junction when symbolic links need privileges the user lacks.
 linkDirectory :: FilePath -> FilePath -> IO ()
 linkDirectory target link = do
+  debug ("symlink directory " <> link <> " -> " <> target)
   result <- try (createDirectoryLink target link) :: IO (Either IOException ())
   case result of
     Right () -> pure ()
-    Left err -> fallbackDirectoryLink target link err
+    Left err -> debug ("symlink directory failed: " <> show err) >> fallbackDirectoryLink target link err
 
 -- | Link a file in the mirror to its original, falling back to a hard link
 -- or copy when symbolic links are unavailable.
 linkFile :: FilePath -> FilePath -> IO ()
 linkFile target link = do
+  debug ("symlink file " <> link <> " -> " <> target)
   result <- try (createFileLink target link) :: IO (Either IOException ())
   case result of
     Right () -> pure ()
-    Left _ -> fallbackFileLink target link
+    Left err -> debug ("symlink file failed: " <> show err) >> fallbackFileLink target link
 
 #ifndef mingw32_HOST_OS
 fallbackDirectoryLink :: FilePath -> FilePath -> IOException -> IO ()
 fallbackDirectoryLink _ _ = ioError
 
 fallbackFileLink :: FilePath -> FilePath -> IO ()
-fallbackFileLink = copyFile
+fallbackFileLink target link = do
+  debug ("symlink failed; copying " <> target <> " -> " <> link)
+  copyFile target link
 #else
 fallbackDirectoryLink :: FilePath -> FilePath -> IOException -> IO ()
 fallbackDirectoryLink target link _ = do
+  debug ("using junction " <> link <> " -> " <> target)
   let quote p = "\"" ++ p ++ "\""
       cmd = "mklink /J " ++ quote link ++ " " ++ quote target
   (code, _, errOut) <- readCreateProcessWithExitCode (shell cmd) ""
@@ -200,10 +221,13 @@ fallbackDirectoryLink target link _ = do
 
 fallbackFileLink :: FilePath -> FilePath -> IO ()
 fallbackFileLink target link = do
+  debug ("trying hard link " <> link <> " -> " <> target)
   result <- try (createHardLink target link) :: IO (Either IOException ())
   case result of
     Right () -> pure ()
-    Left _ -> copyFile target link
+    Left _ -> do
+      debug ("hard link failed; copying " <> target <> " -> " <> link)
+      copyFile target link
 #endif
 
 -- * Portable path mapping

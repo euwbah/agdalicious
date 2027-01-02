@@ -7,6 +7,8 @@ local M = {}
 M.config = {
   lsp = {
     cmd = { "agdalicious-lsp" },
+    -- milliseconds to wait after the last change before loading the document in Agda
+    debounce = 300,
     -- the language server for each backend's FOREIGN/COMPILE code, over the
     -- defaults (GHC: haskell-language-server-wrapper, C/CPP: clangd, JS:
     -- typescript-language-server), e.g. { GHC = { command = { "hls", "--lsp" } }, JS = vim.NIL }
