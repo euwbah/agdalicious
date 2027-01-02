@@ -38,6 +38,7 @@ interface InfoviewGoal {
   goalId: number;
   name: string;
   goalType: string;
+  haveType?: string | null;
   context: string[];
   contextEntries: ContextEntry[];
   range: LspRange;
@@ -95,6 +96,13 @@ export class Infoview implements vscode.Disposable {
     this.subscriptions.push(
       vscode.window.onDidChangeTextEditorSelection((e) => this.schedule(e.textEditor)),
       vscode.window.onDidChangeActiveTextEditor((e) => e && this.schedule(e)),
+      // typing in a hole changes the expression whose type we show
+      vscode.workspace.onDidChangeTextDocument((e) => {
+        const editor = this.currentSourceEditor();
+        if (editor && e.document === editor.document) {
+          this.schedule(editor);
+        }
+      }),
       // a check finished: what the server knows about the goals changed
       vscode.languages.onDidChangeDiagnostics(() => {
         const editor = this.currentSourceEditor();
@@ -427,6 +435,9 @@ export class Infoview implements vscode.Disposable {
     --font: var(--vscode-font-family, system-ui, sans-serif);
     --mono: var(--vscode-editor-font-family, "Cascadia Code", Consolas, monospace);
   }
+  html {
+    font-size: calc((var(--vscode-font-size, 13px) + 2pt) * var(--font-scale, 1));
+  }
   * { box-sizing: border-box; }
   body {
     margin: 0;
@@ -434,7 +445,7 @@ export class Infoview implements vscode.Disposable {
     color: var(--vscode-editor-foreground, var(--vscode-foreground));
     background: var(--vscode-editor-background);
     font-family: var(--font);
-    font-size: var(--vscode-font-size, 13px);
+    font-size: 1rem;
     line-height: 1.45;
   }
   header {
@@ -448,8 +459,8 @@ export class Infoview implements vscode.Disposable {
     background: var(--vscode-sideBar-background, var(--vscode-editor-background));
     border-bottom: 1px solid var(--card-border);
   }
-  header h1 { margin: 0; font-size: 13px; font-weight: 600; letter-spacing: 0.02em; }
-  header .meta { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  header h1 { margin: 0; font-size: 1em; font-weight: 600; letter-spacing: 0.02em; }
+  header .meta { color: var(--muted); font-size: 0.8em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
   .icon-button {
     border: 1px solid transparent;
     background: transparent;
@@ -464,16 +475,14 @@ export class Infoview implements vscode.Disposable {
   section { display: flex; flex-direction: column; gap: 8px; }
   h2 {
     margin: 0;
-    font-size: 11px;
+    font-size: 0.95em;
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.07em;
-    color: var(--muted);
+    color: var(--vscode-foreground);
     display: flex;
-    align-items: center;
+    align-items: baseline;
     gap: 6px;
   }
-  .count { font-weight: 500; opacity: 0.8; }
+  .count { font-weight: 500; opacity: 0.7; font-size: 0.9em; }
   .card {
     background: var(--card-bg);
     border: 1px solid var(--card-border);
@@ -488,14 +497,15 @@ export class Infoview implements vscode.Disposable {
     gap: 8px;
     margin-bottom: 6px;
   }
-  .goal-name { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--vscode-symbolIcon-functionForeground, var(--vscode-foreground)); }
+  .goal-name { font-family: var(--mono); font-size: 1em; font-weight: 600; color: var(--vscode-symbolIcon-functionForeground, var(--vscode-foreground)); }
+  .result-title { font-family: var(--font); font-size: 1em; font-weight: 600; }
   .location {
     border: 0;
     background: transparent;
     color: var(--link);
     cursor: pointer;
     font: inherit;
-    font-size: 11px;
+    font-size: 0.8em;
     padding: 0;
     white-space: nowrap;
   }
@@ -510,17 +520,27 @@ export class Infoview implements vscode.Disposable {
     background: var(--code-bg);
     border-radius: 4px;
     padding: 7px 9px;
-    font-size: 12px;
+    font-size: 0.9em;
     line-height: 1.4;
   }
-  .goal-type { margin: 4px 0 8px; }
-  .goal-type-label { color: var(--muted); font-size: 11px; margin-right: 5px; }
-  .context { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  .goal-compare {
+    display: grid;
+    grid-template-columns: max-content max-content;
+    gap: 4px 10px;
+    align-items: baseline;
+    margin: 4px 0 8px;
+  }
+  .goal-compare-label { color: var(--muted); font-size: 0.85em; }
+  .goal-compare code { font-size: 0.95em; }
+  .goal-compare .match { color: var(--vscode-testing-iconPassed, #73c991); }
+  .goal-compare .mismatch { color: var(--warning); }
+  .context { width: auto; border-collapse: collapse; font-family: var(--mono); font-size: 0.9em; margin-top: 2px; }
   .context td { padding: 3px 4px; vertical-align: top; border-top: 1px solid var(--card-border); }
   .context tr:first-child td { border-top: 0; }
-  .context .hyp-name { color: var(--vscode-debugTokenExpression-name, #9cdcfe); white-space: nowrap; }
-  .context .hyp-type { color: var(--vscode-foreground); overflow-wrap: anywhere; }
-  .context .hyp-meta { color: var(--muted); font-family: var(--font); font-size: 10px; margin-left: 5px; }
+  .context .hyp-name { color: var(--vscode-debugTokenExpression-name, #9cdcfe); white-space: nowrap; text-align: right; padding-right: 0; }
+  .context .hyp-name::after { content: " :"; color: var(--muted); }
+  .context .hyp-type { color: var(--vscode-foreground); overflow-wrap: anywhere; padding-left: 7px; }
+  .context .hyp-meta { color: var(--muted); font-family: var(--font); font-size: 0.8em; margin-left: 5px; }
   .goals-list { display: flex; flex-direction: column; gap: 4px; }
   .goal-row {
     display: flex;
@@ -537,13 +557,13 @@ export class Infoview implements vscode.Disposable {
     font: inherit;
     padding: 4px 6px;
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 0.9em;
   }
   .goal-row:hover { background: var(--vscode-list-hoverBackground, rgba(127,127,127,0.15)); }
   .goal-row.current { background: var(--vscode-list-activeSelectionBackground, rgba(0,127,212,0.16)); color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground)); }
   .goal-row .goal-row-type { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .actions-group { display: flex; flex-direction: column; gap: 5px; }
-  .actions-label { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .actions-label { color: var(--muted); font-size: 0.85em; margin-top: 2px; }
   .action-buttons { display: flex; flex-wrap: wrap; gap: 5px; }
   .action {
     border: 1px solid var(--vscode-button-border, transparent);
@@ -553,7 +573,7 @@ export class Infoview implements vscode.Disposable {
     padding: 4px 8px;
     cursor: pointer;
     font: inherit;
-    font-size: 12px;
+    font-size: 0.92em;
     text-align: left;
   }
   .action:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(127,127,127,0.3)); }
@@ -564,29 +584,28 @@ export class Infoview implements vscode.Disposable {
   .action.edit:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
   .action.quickfix { border-color: var(--vscode-editorLightBulb-foreground, var(--accent)); }
   .action.preferred { font-weight: 600; }
-  .action-hint { color: var(--muted); font-size: 11px; margin-left: 4px; }
   .diagnostic { border-left: 3px solid var(--hint); padding: 8px 10px; }
   .diagnostic.sev-1 { border-left-color: var(--error); }
   .diagnostic.sev-2 { border-left-color: var(--warning); }
   .diagnostic.sev-3 { border-left-color: var(--info); }
   .diagnostic.sev-4 { border-left-color: var(--hint); }
-  .diag-head { display: flex; align-items: baseline; gap: 7px; margin-bottom: 4px; }
-  .badge { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  .diag-head { display: flex; align-items: baseline; gap: 7px; margin-bottom: 4px; flex-wrap: wrap; }
+  .badge { font-size: 0.78em; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
   .diag-1 .badge { color: var(--error); }
   .diag-2 .badge { color: var(--warning); }
   .diag-3 .badge { color: var(--info); }
   .diag-4 .badge { color: var(--hint); }
-  .diag-source { color: var(--muted); font-size: 11px; }
-  .diag-message { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
-  details summary { cursor: pointer; color: var(--link); font-size: 12px; padding: 2px 0; }
+  .diag-source { color: var(--muted); font-size: 0.85em; }
+  .diag-message { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.92em; }
+  details summary { cursor: pointer; color: var(--link); font-size: 0.92em; padding: 2px 0; }
   details > .card, details > .goals-list { margin-top: 6px; }
-  .note { border-left: 3px solid var(--info); padding: 5px 8px; margin-top: 5px; background: var(--code-bg); border-radius: 0 4px 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+  .note { border-left: 3px solid var(--info); padding: 5px 8px; margin-top: 5px; background: var(--code-bg); border-radius: 0 4px 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.92em; }
   .note.error { border-left-color: var(--error); }
   .note.warning { border-left-color: var(--warning); }
   .note.info { border-left-color: var(--info); }
-  .empty { color: var(--muted); font-size: 12px; padding: 4px 0; }
+  .empty { color: var(--muted); font-size: 0.92em; padding: 4px 0; }
   .error-box { border-left: 3px solid var(--error); color: var(--error); }
-  .updated { color: var(--muted); font-size: 11px; }
+  .updated { color: var(--muted); font-size: 0.85em; }
 </style>
 </head>
 <body>
@@ -645,10 +664,16 @@ export class Infoview implements vscode.Disposable {
       head.appendChild(el("span", "goal-name", current.name));
       head.appendChild(locationButton(current.range));
       card.appendChild(head);
-      const typeLine = el("div", "goal-type");
-      typeLine.appendChild(el("span", "goal-type-label", "type"));
-      typeLine.appendChild(el("code", "", current.goalType || "?"));
-      card.appendChild(typeLine);
+      const compare = el("div", "goal-compare");
+      compare.appendChild(el("span", "goal-compare-label", "Goal"));
+      compare.appendChild(el("code", "", current.goalType || "?"));
+      if (current.haveType !== undefined && current.haveType !== null) {
+        compare.appendChild(el("span", "goal-compare-label", "Have"));
+        const has = current.haveType;
+        const cls = has === current.goalType ? "match" : "mismatch";
+        compare.appendChild(el("code", cls, has));
+      }
+      card.appendChild(compare);
       const entries = current.contextEntries || [];
       if (entries.length > 0) {
         const table = el("table", "context");
@@ -718,11 +743,8 @@ export class Infoview implements vscode.Disposable {
         const action = item.action;
         const button = el("button", "action " + action.kind + (action.preferred ? " preferred" : ""));
         button.appendChild(document.createTextNode(action.title));
-        if (action.kind === "quickfix" && action.detail) {
-          button.title = action.detail;
-        } else if (action.detail) {
-          button.title = "Prompt: " + action.detail;
-          button.appendChild(el("span", "action-hint", action.detail));
+        if (action.detail) {
+          button.title = action.kind === "quickfix" ? action.detail : "Prompt: " + action.detail;
         }
         button.addEventListener("click", function () {
           vscode.postMessage({ type: "action", index: item.index });
@@ -759,7 +781,7 @@ export class Infoview implements vscode.Disposable {
     const sec = section("Last action");
     const card = el("div", "card");
     const head = el("div", "goal-head");
-    head.appendChild(el("span", "goal-name", result.title));
+    head.appendChild(el("span", "result-title", result.title));
     if (result.reply && result.reply.changed) head.appendChild(el("span", "updated", "document updated"));
     card.appendChild(head);
     if (result.error) {
@@ -847,6 +869,42 @@ export class Infoview implements vscode.Disposable {
       render();
     }
   });
+
+  let fontScale = 1;
+  try {
+    const saved = vscode.getState();
+    if (saved && typeof saved.fontScale === "number" && isFinite(saved.fontScale)) {
+      fontScale = Math.min(2.5, Math.max(0.7, saved.fontScale));
+    }
+  } catch (e) {}
+  function applyFontScale() {
+    document.documentElement.style.setProperty("--font-scale", String(fontScale));
+    try { vscode.setState({ fontScale: fontScale }); } catch (e) {}
+  }
+  applyFontScale();
+  window.addEventListener("wheel", function (event) {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    fontScale = Math.min(2.5, Math.max(0.7, fontScale + (event.deltaY < 0 ? 0.1 : -0.1)));
+    applyFontScale();
+  }, { passive: false });
+  window.addEventListener("keydown", function (event) {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    if (event.key === "=" || event.key === "+") {
+      event.preventDefault();
+      fontScale = Math.min(2.5, fontScale + 0.1);
+      applyFontScale();
+    } else if (event.key === "-" || event.key === "_") {
+      event.preventDefault();
+      fontScale = Math.max(0.7, fontScale - 0.1);
+      applyFontScale();
+    } else if (event.key === "0") {
+      event.preventDefault();
+      fontScale = 1;
+      applyFontScale();
+    }
+  });
+
   vscode.postMessage({ type: "ready" });
 })();
 </script>

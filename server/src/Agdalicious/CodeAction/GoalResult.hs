@@ -99,12 +99,14 @@ render info = case info ^? key "goalInfo" of
       , ("Have: " <>) <$> g ^? key "typeAux" . key "expr" . _String
       , g ^? key "expr" . _String
       , g ^? key "signature" . _String
-      , context g
+      , contextEntries (g ^.. key "entries" . values)
       ]
-  Nothing ->
-    maybe (decodeUtf8 (BL.toStrict (Aeson.encode info))) id $
-      listToMaybe (mapMaybe (\k -> info ^? key k . _String) ["message", "expr", "contents"])
+  Nothing -> case info ^? key "kind" . _String of
+    Just "Context" -> maybe (decodeUtf8 (BL.toStrict (Aeson.encode info))) id (contextEntries (info ^.. key "context" . values))
+    _ ->
+      maybe (decodeUtf8 (BL.toStrict (Aeson.encode info))) id $
+        listToMaybe (mapMaybe (\k -> info ^? key k . _String) ["message", "expr", "contents"])
   where
-    context g = case [n <> " : " <> b | e <- g ^.. key "entries" . values, n <- maybeToList (e ^? key "reifiedName" . _String), b <- maybeToList (e ^? key "binding" . _String)] of
+    contextEntries es = case [n <> " : " <> b | e <- es, n <- maybeToList (e ^? key "reifiedName" . _String), b <- maybeToList (e ^? key "binding" . _String)] of
       [] -> Nothing
-      es -> Just (T.intercalate "\n" ("————" : es))
+      ls -> Just (T.intercalate "\n" ("----" : ls))

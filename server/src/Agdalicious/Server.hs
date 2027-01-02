@@ -402,31 +402,45 @@ hover uri pos = runMaybeT $ do
 -- | A hole: its type, and what is in scope there.
 goalInfo :: Uri -> Goal -> ServerM Info
 goalInfo uri g = do
-  (types, entries) <- goalParts uri (goal g)
+  (types, entries, _) <- goalParts uri (goal g) ""
   pure
     mempty
       { signature = ["?" <> T.pack (show (goal g)) <> " : " <> ty | ty <- types]
       , code = [Infoview.reifiedName e <> " : " <> Infoview.binding e | e <- entries]
       }
 
--- | What Agda says about a goal: its type, and its local context entries.
-goalParts :: Uri -> Int -> ServerM ([T.Text], [Infoview.ContextEntry])
-goalParts uri g = do
-  rs <- query uri ("Cmd_goal_type_context Simplified " <> show g <> " noRange \"\"")
-  let entries =
-        [ Infoview.ContextEntry
-            { Infoview.reifiedName = maybe "" id (e ^? key "reifiedName" . _String)
-            , Infoview.binding = maybe "" id (e ^? key "binding" . _String)
-            , Infoview.originalName = e ^? key "originalName" . _String
-            , Infoview.inScope = maybe True id (e ^? key "inScope" . _Bool)
-            }
-        | e <- rs ^.. traverse . key "info" . key "goalInfo" . key "entries" . values
-        , e ^? key "reifiedName" . _String /= Nothing
-        ]
-  pure
-    ( rs ^.. traverse . key "info" . key "goalInfo" . key "type" . _String
-    , entries
-    )
+-- | What Agda says about a goal: its type, its local context entries, and
+-- (when the hole contains an expression) the type Agda infers for that
+-- expression. If the expression does not type-check, the goal type and
+-- context from @Cmd_goal_type_context@ are still returned.
+goalParts :: Uri -> Int -> T.Text -> ServerM ([T.Text], [Infoview.ContextEntry], Maybe T.Text)
+goalParts uri g input = do
+  let base = "Simplified " <> show g <> " noRange "
+      text = T.strip input
+  rs0 <-
+    query uri $
+      if T.null text
+        then "Cmd_goal_type_context " <> base <> "\"\""
+        else "Cmd_goal_type_context_infer " <> base <> show (T.unpack text)
+  let parse rs =
+        ( rs ^.. traverse . key "info" . key "goalInfo" . key "type" . _String
+        , [ Infoview.ContextEntry
+              (maybe "" id (e ^? key "reifiedName" . _String))
+              (maybe "" id (e ^? key "binding" . _String))
+              (e ^? key "originalName" . _String)
+              (maybe True id (e ^? key "inScope" . _Bool))
+          | e <- rs ^.. traverse . key "info" . key "goalInfo" . key "entries" . values
+          , e ^? key "reifiedName" . _String /= Nothing
+          ]
+        , listToMaybe [e | r <- rs, Just e <- [r ^? key "info" . key "goalInfo" . key "typeAux" . key "expr" . _String]]
+        )
+      (types0, entries0, have0) = parse rs0
+  if not (T.null text) && null types0
+    then do
+      rs <- query uri ("Cmd_goal_type_context " <> base <> "\"\"")
+      let (types, entries, _) = parse rs
+      pure (types, entries, Just (maybe "?" id have0))
+    else pure (types0, entries0, if T.null text then Nothing else Just (maybe "?" id have0))
 
 -- | A keyword, symbol, pragma or option is explained by the manual; a name by
 -- its type, its definition and the comments in its source.
@@ -904,11 +918,14 @@ infoview InfoviewParams {textDocument, position} = do
   rope <- maybe mempty (^. file_text) <$> getVirtualFile (toNormalizedUri uri)
   let allGoals = maybe [] Doc.goals doc
       off = offsetOf position rope
-      cur = off >>= \o -> goalAt o allGoals
+      liveCur = off >>= \o -> currentHole rope o allGoals
+      cur = fst <$> liveCur
+      curHole = maybe "" snd liveCur
+      curId = goal <$> cur
       line = position ^. L.line
-  (curTypes, curEntries) <- case cur of
-    Nothing -> pure ([], [])
-    Just g -> goalParts uri (goal g)
+  (curTypes, curEntries, curHave) <- case cur of
+    Nothing -> pure ([], [], Nothing)
+    Just g -> goalParts uri (goal g) curHole
   ds <- liftIO (Map.findWithDefault [] uri <$> readMVar agdaDiagnostics)
   let shownDiagnostics = filter (not . isVisibleGoalDiagnostic) ds
       relevant = filter (rangeTouchesLine line . (^. L.range)) shownDiagnostics
@@ -917,13 +934,15 @@ infoview InfoviewParams {textDocument, position} = do
             (goal g)
             ("?" <> tshow (goal g))
             (if isCurrent then maybe "" id (listToMaybe curTypes) else maybe "" id (goalType g))
+            (if isCurrent then curHave else Nothing)
             (if isCurrent then [Infoview.reifiedName e <> " : " <> Infoview.binding e | e <- curEntries] else [])
             (if isCurrent then curEntries else [])
-            (rangeOf (goalFrom g) (goalTo g) rope)
+            (rangeOf (goalFrom view) (goalTo view) rope)
             isCurrent
             (goalKind g)
         | g <- allGoals
-        , let isCurrent = maybe False (\c -> goal c == goal g) cur
+        , let isCurrent = Just (goal g) == curId
+              view = if isCurrent then maybe g id cur else g
         ]
       goalActions =
         [ Infoview.Action
@@ -931,7 +950,7 @@ infoview InfoviewParams {textDocument, position} = do
             (if isQueryCommand (CodeAction.agdaCommand c) then "query" else "edit")
             (CodeAction.prompt c)
             (Just goalCommandName)
-            (Just [Aeson.toJSON uri, Aeson.toJSON (goal g), Aeson.toJSON (CodeAction.agdaCommand c), Aeson.toJSON (CodeAction.prompt c), Aeson.toJSON (holeContents (slice (goalFrom g) (goalTo g) rope))])
+            (Just [Aeson.toJSON uri, Aeson.toJSON (goal g), Aeson.toJSON (CodeAction.agdaCommand c), Aeson.toJSON (CodeAction.prompt c), Aeson.toJSON curHole])
             Nothing
             False
         | Just g <- [cur]
@@ -958,6 +977,34 @@ infoview InfoviewParams {textDocument, position} = do
         (goalActions <> fixActions)
         (map (^. L.message) shownDiagnostics)
     )
+
+-- | The goal at an offset. Before a reload updates 'Document.goals', the
+-- cursor may have moved past the old end of a hole while typing in it, so
+-- also recognize the live @{! ... !}@ around the cursor and use its current
+-- range and text.
+currentHole :: Rope -> Int -> [Goal] -> Maybe (Goal, T.Text)
+currentHole rope off goals = case goalAt off goals of
+  Just g -> Just (g, holeContents (slice (goalFrom g) (goalTo g) rope))
+  Nothing -> do
+    let text = T.replace "\r\n" "\n" (Rope.toText rope)
+    (from, to) <- liveHoleAt text off
+    g <- listToMaybe [g | g <- goals, goalFrom g == from]
+    let g' = g {goalFrom = from, goalTo = to}
+    pure (g', holeContents (slice from to rope))
+
+-- | The @{! ... !}@ hole containing the 1-based character offset @off@.
+liveHoleAt :: T.Text -> Int -> Maybe (Int, Int)
+liveHoleAt text off = do
+  let before = T.take off text
+      (pre, _) = T.breakOnEnd "{!" before
+  guard (not (T.null pre))
+  let start0 = T.length pre - 2
+      after = T.drop (start0 + 2) text
+      (inside, rest) = T.breakOn "!}" after
+  guard (not (T.null rest))
+  let from = start0 + 1
+      to = from + 2 + T.length inside + 2
+  pure (from, to)
 
 isQueryCommand :: T.Text -> Bool
 isQueryCommand cmd = any (`T.isPrefixOf` cmd) ["Cmd_goal_type", "Cmd_context", "Cmd_infer", "Cmd_helper_function", "Cmd_compute", "Cmd_why_in_scope", "Cmd_show_module_contents"]

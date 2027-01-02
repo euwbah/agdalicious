@@ -49,6 +49,8 @@ data Goal = Goal
   , name :: Text
   -- ^ e.g. @?0@
   , goalType :: Text
+  , haveType :: Maybe Text
+  -- ^ the type of the expression currently in the hole, when non-empty
   , context :: [Text]
   -- ^ hypotheses, already pretty-printed (@x : N@)
   , contextEntries :: [ContextEntry]
