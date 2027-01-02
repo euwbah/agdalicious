@@ -29,11 +29,24 @@ render :: Info -> Text
 render Info {signature, summary, code, links, details} =
   T.intercalate "\n\n" . filter (not . T.null) $
     [ agda signature
-    , T.intercalate "\n\n" summary
+    , lf (T.intercalate "\n\n" summary)
     , agda code
-    , T.intercalate " · " ["[" <> l <> "](" <> u <> ")" | (l, u) <- links]
-    , if null details then "" else "---\n\n" <> T.intercalate "\n\n" details
+    , lf (T.intercalate " · " ["[" <> l <> "](" <> u <> ")" | (l, u) <- links])
+    , if null details then "" else "---\n\n" <> lf (T.intercalate "\n\n" details)
     ]
   where
+    lf = T.replace "\r" "\n" . T.replace "\r\n" "\n"
+    -- A fence must be longer than any backtick run in the code, so that a
+    -- line such as a literate Agda fence inside a declaration cannot close
+    -- the block early and turn the rest of the hover into raw code.
     agda [] = ""
-    agda ls = "```agda\n" <> T.intercalate "\n" ls <> "\n```"
+    agda ls =
+      let body = T.intercalate "\n" (map lf ls)
+          fence = T.replicate (max 3 (1 + maximum (0 : map (longestRun . T.unpack . lf) ls))) "`"
+      in fence <> "agda\n" <> body <> "\n" <> fence
+    longestRun = go 0 0
+      where
+        go best run [] = max best run
+        go best run (c : cs)
+          | c == '`' = go best (run + 1) cs
+          | otherwise = go (max best run) 0 cs

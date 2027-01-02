@@ -29,8 +29,11 @@ import System.Directory (listDirectory)
 import System.FilePath (takeDirectory, (</>))
 
 data Declaration = Declaration
-  { code :: [Text]
-  -- ^ the declaration, or only its type signature if it is long
+  { signature :: [Text]
+  -- ^ its type signature (or header, for data/record types), if it has one
+  , code :: [Text]
+  -- ^ its declaration/implementation, without the type signature; empty if
+  -- it is too long to show whole
   , complete :: Bool
   -- ^ whether 'code' is all of it
   , doc :: [Text]
@@ -44,21 +47,39 @@ maxLines = 12
 
 -- | The declaration on a line (counted from 0) of a file's lines.
 declaration :: Int -> [Text] -> Declaration
-declaration n ls = Declaration {code = if complete then decl else signature, complete, doc, section}
+declaration n ls = Declaration {signature, code = if complete then body else [], complete, doc, section}
   where
-    (above, here) = splitAt n ls
+    cleaned = map clean ls
+    (above, here) = splitAt n cleaned
     first = case here of
       l : _ -> l
       [] -> ""
     depth = indentation first
     -- the lines that belong to it: indented further, or at its level but not
-    -- the next signature, fixity or pragma
+    -- the next signature, fixity or pragma. Fences of literate Agda end it.
     rest = takeWhile continues (drop 1 here)
     continues l =
-      not (blank l) && (indentation l > depth || (indentation l == depth && not (startsDeclaration l)))
+      not (blank l)
+        && not (isFence l)
+        && (indentation l > depth || (indentation l == depth && not (startsDeclaration l)))
     decl = first : rest
     complete = length decl <= maxLines
-    signature = take maxLines (first : takeWhile (\l -> not (blank l) && indentation l > depth) (drop 1 here))
+    -- A type signature starts with a line with a top-level colon and no
+    -- definition, and may continue on more-indented lines. A data or record
+    -- header ends in @where@; its constructors/fields are the body.
+    isTypeSignature l = hasTopColon l && not (" = " `T.isInfixOf` l)
+    hasTopColon l = " : " `T.isInfixOf` l || " :" `T.isSuffixOf` T.stripEnd l
+    endsWithWhere l = "where" `T.isSuffixOf` T.stripEnd l
+    signature =
+      if isTypeSignature first
+        then
+          first
+            : if endsWithWhere first
+              then []
+              else takeWhile sigContinuation rest
+        else []
+    sigContinuation l = not (blank l) && not (isFence l) && not (isComment l) && indentation l > depth
+    body = drop (length signature) decl
     -- above it, nearest first
     up = reverse above
     doc = case comments (dropWhile skippable (dropBlank up)) of
@@ -69,6 +90,14 @@ declaration n ls = Declaration {code = if complete then decl else signature, com
     dropBlank xs = xs
     skippable l = any (`T.isPrefixOf` T.stripStart l) ["infix", "{-#"]
     comments xs = span (\l -> isComment l && not (isRule l)) xs
+
+clean :: Text -> Text
+clean = T.dropWhileEnd (== '\r')
+
+isFence :: Text -> Bool
+isFence l =
+  let s = T.stripStart l
+  in "```" `T.isPrefixOf` s || "~~~" `T.isPrefixOf` s
 
 -- | The name declared at an offset of a file's text, e.g. @_+_@.
 definedName :: Int -> Text -> Text
@@ -81,21 +110,25 @@ data Module = Module
   }
 
 moduleOf :: [Text] -> Module
-moduleOf ls =
+moduleOf rawLs =
   Module
     { moduleName = listToMaybe (mapMaybe (fmap (T.takeWhile (not . isSpace) . T.stripStart) . T.stripPrefix "module ") ls)
     , header = paragraphs (takeWhile (\l -> blank l || isComment l) ls)
     }
+  where
+    ls = map clean rawLs
 
 -- | The built-in a name is bound to (@BUILTIN NATURAL@), by a pragma in its file.
 builtinOf :: Text -> [Text] -> Maybe Text
-builtinOf name ls =
+builtinOf name rawLs =
   listToMaybe
     [ "BUILTIN " <> b
     | l <- ls
     , ["{-#", "BUILTIN", b, n, "#-}"] <- [T.words l]
     , n == name
     ]
+  where
+    ls = map clean rawLs
 
 data Library = Library {libraryName, libraryVersion :: Text}
 

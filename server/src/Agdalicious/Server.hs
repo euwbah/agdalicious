@@ -420,9 +420,10 @@ nameInfo :: Uri -> T.Text -> Token -> FilePath -> Int -> ServerM Info
 nameInfo uri word tok file off = do
   src <- textOf file
   lib <- liftIO (Source.libraryOf file)
-  let ls = Rope.lines src
+  let srcText = T.replace "\r\n" "\n" (Rope.toText src)
+      ls = T.lines srcText
       line = fromIntegral (positionOf off src ^. L.line)
-      name = Source.definedName off (Rope.toText src)
+      name = Source.definedName off srcText
       decl = Source.declaration line ls
       modul = Source.moduleOf ls
       builtin = Source.builtinOf name ls >>= Manual.term
@@ -430,7 +431,7 @@ nameInfo uri word tok file off = do
       -- as it is called here (ℕ, not Nat), unless it is part of an operator
       shown = if "_" `T.isInfixOf` name && word /= name then name else word
   ty <- if kind "bound" || kind "module" then pure Nothing else inferType uri (nub [word, name])
-  let declared = [T.strip c | c : _ <- [Source.code decl], " : " `T.isInfixOf` c]
+  let declared = Source.signature decl
       signature
         | kind "module" = ["module " <> m | m <- maybeToList (Source.moduleName modul)]
         -- an inferred type with metavariables (for implicit arguments Agda
@@ -445,7 +446,7 @@ nameInfo uri word tok file off = do
         | otherwise = [Manual.summary e | e <- maybeToList builtin]
       code
         | kind "module" || kind "bound" = []
-        | Source.complete decl && map T.strip (Source.code decl) /= signature = Source.code decl
+        | Source.complete decl && not (null (Source.code decl)) = Source.code decl
         | otherwise = maybe [] (T.lines . Manual.example) builtin
       place = catMaybes [Source.moduleName modul, Source.section decl]
       libLink = do
